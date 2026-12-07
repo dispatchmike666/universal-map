@@ -153,6 +153,7 @@ const wikipedia = {
 
 const SOURCES = [
   kbSource('movies', 'Movies & TV', 'data/movies.json', 'Type a movie or show...'),
+  kbSource('games', 'Video games', 'data/games.json', 'Type a video game...'),
   wikipedia
 ];
 
@@ -319,17 +320,24 @@ q.addEventListener('keydown', async e => {
 });
 q.addEventListener('blur', () => setTimeout(() => sugg.style.display = 'none', 100));
 q.addEventListener('focus', () => { if (suggItems.length) sugg.style.display = 'block'; });
-srcSel.addEventListener('change', () => { q.placeholder = currentSource().placeholder; q.focus(); });
+srcSel.addEventListener('change', () => {
+  q.placeholder = currentSource().placeholder;
+  suggItems = []; renderSugg();
+  if (!current) showStarters();   // nothing on screen yet: refresh the "try these" chips for this category
+  q.focus();
+});
 addEventListener('resize', () => { if (current) draw(current); });
 
 /* ---------- start ---------- */
-(async function start() {
-  if (location.hash.length > 1) return route();
+async function showStarters() {
+  const chips = $('chips');
+  chips.innerHTML = '';
   const source = currentSource();
+  q.placeholder = source.placeholder;
   if (!source.starters) return;
   try {
     const list = await source.starters();
-    const chips = $('chips');
+    if (source !== currentSource()) return;   // category changed while loading
     list.forEach(s => {
       const b = document.createElement('button');
       b.textContent = s.title;
@@ -339,7 +347,8 @@ addEventListener('resize', () => { if (current) draw(current); });
   } catch (e) {
     statusEl.textContent = e.message + '. Run the data pipeline, or switch the source to Wikipedia.';
   }
-})();
+}
+if (location.hash.length > 1) route(); else showStarters();
 </script>
 </body>
 </html>

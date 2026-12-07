@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Step 1b: merge a fetch run (pipeline/raw/) into the persistent store (store.json.gz).
+"""Step 2: merge a fetch run (raw/<category>/) into the saved database (store/<category>.json.gz).
 
 The store is the knowledge base. A full run rebuilds it from scratch (first build, monthly refresh).
-An update run (fetch_movies.py --only-new) only adds titles that were not in it yet.
+An update run (fetch.py --only-new) only adds titles that were not in it yet.
 Refuses to merge a download that did not finish.
 
-    python ingest.py
+    python ingest.py --category movies
 """
 import argparse
 import gzip
@@ -15,12 +15,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))  # needed under python -I
-from fetch_movies import CLASSES, TRAITS  # noqa: E402
+from categories import CATEGORIES, kinds, paths  # noqa: E402
 
-HERE = Path(__file__).parent
-RAW = HERE / "raw"
-STORE = HERE / "store.json.gz"
-KIND_NAMES = list(CLASSES.values())
+RAW = STORE = None   # set in main()
 YEAR_RE = re.compile(r"^[+-]?(\d{4})")
 
 
@@ -59,10 +56,16 @@ def load_store():
 
 
 def main():
-    argparse.ArgumentParser().parse_args()
+    global RAW, STORE
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--category", default="movies", choices=list(CATEGORIES))
+    args = ap.parse_args()
+    cfg = CATEGORIES[args.category]
+    CLASSES, TRAITS, KIND_NAMES = cfg["classes"], cfg["traits"], kinds(cfg)
+    RAW, STORE, _ = paths(args.category)
     meta = json.loads((RAW / "_meta.json").read_text()) if (RAW / "_meta.json").exists() else {}
     if not meta.get("complete"):
-        raise SystemExit("raw/ is from a download that did not finish. Run fetch_movies.py again (it resumes).")
+        raise SystemExit("raw/ is from a download that did not finish. Run fetch.py again (it resumes).")
     # a full run is authoritative: titles that no longer qualify drop out. An update run only adds.
     store = {"items": {}} if meta.get("mode") == "full" else load_store()
 
@@ -123,6 +126,7 @@ def main():
     added = sum(1 for i in fresh if i not in store["items"])
     store["items"].update(fresh)   # each refreshed title replaces its old record whole
 
+    STORE.parent.mkdir(parents=True, exist_ok=True)
     with gzip.open(STORE, "wt", encoding="utf-8", compresslevel=9) as f:
         json.dump(store, f, separators=(",", ":"), ensure_ascii=False)
     print(f"merged {len(fresh)} titles ({added} new). Store now holds {len(store['items'])}.")

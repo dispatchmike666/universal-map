@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Step 2: turn the saved store (store.json.gz) into data/movies.json (items + weighted related links).
+"""Step 3: turn the saved database (store/<category>.json.gz) into data/<category>.json (titles + weighted links).
 
 Score between two titles = cosine similarity of their trait vectors, where each trait is
 weighted by (how much that kind of trait matters) x (how rare the shared value is).
@@ -12,38 +12,29 @@ import gzip
 import json
 import math
 import re
+import sys
 from collections import defaultdict
 from pathlib import Path
 
-HERE = Path(__file__).parent
-OUT = HERE.parent / "data" / "movies.json"
-
-KIND_NAMES = ["film", "animated film", "TV series", "miniseries", "anime series"]
-
-# how much each kind of shared trait matters
-WEIGHT = {"series": 5, "based_on": 6, "director": 3, "writer": 1.5, "composer": 2,
-          "cast": 1.2, "company": 1.0, "genre": 0.9, "subject": 2, "location": 1.0,
-          "country": 0.3, "language": 0.2, "decade": 0.6}
-LABEL = {"series": "Franchise", "based_on": "Based on", "director": "Director", "writer": "Writer",
-         "composer": "Composer", "cast": "Cast", "company": "Studio", "genre": "Genre",
-         "subject": "Theme", "location": "Setting", "country": "Country", "language": "Language",
-         "decade": "Era"}
-# explicit item-to-item links: bonus added straight to the score
-DIRECT = {"follows": 0.35, "followed_by": 0.35, "derivative": 0.30, "influenced_by": 0.20,
-          "based_on": 0.25}
+sys.path.insert(0, str(Path(__file__).parent))  # needed under python -I
+from categories import CATEGORIES, kinds, paths  # noqa: E402
 
 TOP_K = 20
 MAX_DF_SHARE = 0.12   # ignore values shared by more than 12% of all titles (too generic)
 MIN_SCORE = 0.02
-MAX_SERIES_SIZE = 40
-LISTY = re.compile(r"greatest|\bbest\b|\btop\s*\d|\blist of\b|\b\d{3,}\b|catalog|filmography|productions", re.I)
 
 
 def main():
-    argparse.ArgumentParser().parse_args()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--category", default="movies", choices=list(CATEGORIES))
+    args = ap.parse_args()
+    cfg = CATEGORIES[args.category]
+    WEIGHT, LABEL, DIRECT = cfg["weight"], cfg["label_text"], cfg["direct"]
+    KIND_NAMES, MAX_SERIES_SIZE, LISTY = kinds(cfg), cfg["max_series_size"], re.compile(cfg["listy"], re.I)
+    _, STORE, OUT = paths(args.category)
 
     # ---- items and traits come from the persistent store (see ingest.py)
-    with gzip.open(HERE / "store.json.gz", "rt", encoding="utf-8") as f:
+    with gzip.open(STORE, "rt", encoding="utf-8") as f:
         store = json.load(f)
     items = {}
     feats = defaultdict(dict)    # item id -> {(trait, value id): value label}
@@ -119,7 +110,7 @@ def main():
         for b, s in scores.items():
             if s < MIN_SCORE:
                 continue
-            boost = 1 + 0.1 * math.log10(max(items[b]["sl"], 20) / 20)
+            boost = 1 + 0.1 * math.log10(max(items[b]["sl"], cfg["min_links"]) / cfg["min_links"])
             ranked.append((s * boost, b))
         ranked.sort(reverse=True)
         edges[a] = ranked[:TOP_K]
@@ -150,7 +141,7 @@ def main():
             row.append([index[b], round(s * 1000)] + why)
         out_edges.append(row)
 
-    OUT.parent.mkdir(exist_ok=True)
+    OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps({
         "generated": datetime.date.today().isoformat(),
         "source": "Wikidata (CC0)",
@@ -162,7 +153,7 @@ def main():
     print(f"wrote {OUT} with {len(out_items)} titles, {OUT.stat().st_size / 1e6:.1f} MB")
 
     # ---- eyeball check
-    for probe in ("Inception", "The Godfather", "Breaking Bad", "Spirited Away", "Toy Story"):
+    for probe in cfg["probes"]:
         m = [n for n, it in enumerate(out_items) if it[1] == probe]
         if not m:
             print(f"\n{probe}: not in data")

@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Universal Map</title>
+<style>
+  :root { --bg:#f6f4ef; --fg:#1d1d1f; --muted:#7a776f; --accent:#2f6fed; --node:#ffffff; --line:#d9d5ca; --edge:#b9b4a6; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14151a; --fg:#ececf0; --muted:#8b8d98; --accent:#6c9bff; --node:#1f2128; --line:#2f323c; --edge:#4a4e5c; }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--fg);
+    font:15px/1.4 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; overflow:hidden; }
+  header { position:fixed; top:0; left:0; right:0; z-index:5; display:flex; gap:8px; align-items:flex-start; padding:12px 16px; }
+  #box { position:relative; flex:1; max-width:560px; }
+  input { width:100%; padding:10px 14px; border-radius:10px; border:1px solid var(--line);
+    background:var(--node); color:var(--fg); font-size:16px; }
+  select { padding:10px; border-radius:10px; border:1px solid var(--line); background:var(--node); color:var(--fg); font-size:14px; }
+  #sugg { position:absolute; top:46px; left:0; right:0; background:var(--node); border:1px solid var(--line);
+    border-radius:10px; overflow:hidden; display:none; box-shadow:0 8px 24px rgba(0,0,0,.12); }
+  #sugg div { padding:8px 14px; cursor:pointer; display:flex; justify-content:space-between; gap:12px; }
+  #sugg div small { color:var(--muted); white-space:nowrap; }
+  #sugg div.on, #sugg div:hover { background:var(--accent); color:#fff; }
+  #sugg div.on small, #sugg div:hover small { color:#e8eeff; }
+  #status { position:fixed; bottom:10px; left:16px; right:16px; color:var(--muted); font-size:12.5px; pointer-events:none; }
+  svg { position:fixed; inset:0; width:100%; height:100%; }
+  .edge { stroke:var(--edge); stroke-linecap:round; }
+  .node { cursor:pointer; animation:pop .4s ease both; }
+  .float { animation:drift var(--d,7s) ease-in-out var(--o,0s) infinite alternate; }
+  @keyframes drift { from { transform:translate(-3px,-2px); } to { transform:translate(3px,3px); } }
+  @keyframes pop { from { opacity:0; } to { opacity:1; } }
+  .node text { fill:var(--fg); text-anchor:middle; dominant-baseline:central; pointer-events:none; }
+  .node .yr { fill:var(--muted); font-size:11px; }
+  .node rect { fill:var(--node); stroke:var(--line); transition:stroke .15s; }
+  .node:hover rect { stroke:var(--accent); stroke-width:2; }
+  .node.center rect { fill:var(--accent); stroke:var(--accent); }
+  .node.center text { fill:#fff; font-weight:600; font-size:18px; }
+  #tip { position:fixed; z-index:6; max-width:300px; padding:10px 12px; border-radius:10px; font-size:13px;
+    background:var(--node); border:1px solid var(--line); display:none; pointer-events:none; box-shadow:0 6px 20px rgba(0,0,0,.14); }
+  #tip b { display:block; font-size:14px; }
+  #tip .m { color:var(--muted); }
+  #tip .why { margin-top:6px; color:var(--accent); }
+  #empty { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center;
+    color:var(--muted); text-align:center; padding:24px; gap:14px; }
+  #chips { display:flex; flex-wrap:wrap; gap:8px; justify-content:center; max-width:640px; }
+  #chips button { padding:7px 13px; border-radius:99px; border:1px solid var(--line); background:var(--node);
+    color:var(--fg); font-size:14px; cursor:pointer; }
+  #chips button:hover { border-color:var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <div id="box">
+    <input id="q" placeholder="Type a movie or show..." autocomplete="off" autofocus>
+    <div id="sugg"></div>
+  </div>
+  <select id="src" title="Data source"></select>
+</header>
+<svg id="svg"></svg>
+<div id="empty"><div>Type a title. Closer means more related. Click any bubble to re-center on it.</div><div id="chips"></div></div>
+<div id="tip"></div>
+<div id="status"></div>
+
+<script>
+/* ---------- Data sources ----------
+   A source provides:
+     suggest(text)  -> [{key, title, sub}]          (can be async)
+     open(key)      -> {title, sub, items:[{key, title, sub, score 0..1, desc, why}], credit}
+     starters()     -> [{key, title}]               (optional "try these" chips)
+   To add a category or source, push another object into SOURCES. */
+
+const norm = s => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+
+/* Our own knowledge base, built by pipeline/ from Wikidata and refreshed on a schedule. */
+function kbSource(id, label, file, placeholder) {
+  let db = null, loading = null, byId = null, titles = null;
+  async function load() {
+    if (db) return db;
+    loading = loading || fetch(file).then(r => {
+      if (!r.ok) throw new Error(label + ' data not found (' + file + ')');
+      return r.json();
+    }).then(d => {
+      db = d;
+      byId = new Map(d.items.map((it, i) => [it[0], i]));
+      titles = d.items.map(it => norm(it[1]));
+      return d;
+    });
+    return loading;
+  }
+  const sub = it => [db.kinds[it[5]], it[2]].filter(Boolean).join(', ');
+  return {
+    id, label, placeholder,
+    async suggest(text) {
+      await load();
+      const t = norm(text.trim());
+      if (!t) return [];
+      const hits = [];
+      for (let i = 0; i < titles.length; i++) {
+        const p = titles[i].indexOf(t);
+        if (p === -1) continue;
+        hits.push({ i, rank: (p === 0 ? 0 : titles[i].includes(' ' + t) ? 1 : 2), sl: db.items[i][3] });
+      }
+      hits.sort((a, b) => a.rank - b.rank || b.sl - a.sl);
+      return hits.slice(0, 8).map(h => ({ key: db.items[h.i][0], title: db.items[h.i][1], sub: sub(db.items[h.i]) }));
+    },
+    async starters() {
+      await load();
+      const top = db.items.map((it, i) => i).sort((a, b) => db.items[b][3] - db.items[a][3]).slice(0, 150);
+      return top.sort(() => Math.random() - .5).slice(0, 8).map(i => ({ key: db.items[i][0], title: db.items[i][1] }));
+    },
+    async open(key) {
+      await load();
+      const i = byId.get(key);
+      if (i === undefined) return null;
+      const row = db.edges[i], max = Math.max(...row.map(e => e[1]), 1);
+      return {
+        title: db.items[i][1], sub: sub(db.items[i]),
+        credit: db.source + ', updated ' + db.generated + '. ' + db.items.length.toLocaleString() + ' titles.',
+        items: row.map(e => ({
+          key: db.items[e[0]][0], title: db.items[e[0]][1], sub: sub(db.items[e[0]]),
+          year: db.items[e[0]][2], desc: db.items[e[0]][4], score: e[1] / max,
+          why: e.slice(2).map(w => db.features[w])
+        }))
+      };
+    }
+  };
+}
+
+/* Live Wikipedia lookup: works for anything, but quality is "related article", not "people also like". */
+const wikipedia = {
+  id: 'wikipedia', label: 'Anything (Wikipedia)', placeholder: 'Type anything...',
+  async suggest(text) {
+    const u = 'https://en.wikipedia.org/w/api.php?action=opensearch&format=json&origin=*&limit=8&search=' + encodeURIComponent(text);
+    const r = await (await fetch(u)).json();
+    return r[1].map(t => ({ key: t, title: t, sub: '' }));
+  },
+  async open(title) {
+    const u = 'https://en.wikipedia.org/w/api.php?action=query&format=json&origin=*'
+      + '&generator=search&gsrnamespace=0&gsrlimit=24&gsrsearch=' + encodeURIComponent('morelike:' + title)
+      + '&prop=description&redirects=1';
+    const r = await (await fetch(u)).json();
+    const pages = Object.values((r.query && r.query.pages) || {}).sort((a, b) => a.index - b.index)
+      .filter(p => p.title !== title && !/^(List of|Category:|Portal:)/.test(p.title));
+    if (!pages.length) return null;
+    return {
+      title, sub: '', credit: 'Source: Wikipedia (CC BY-SA), live lookup.',
+      items: pages.map((p, n) => ({ key: p.title, title: p.title, sub: '', desc: p.description || '',
+        score: 1 - n / (pages.length * 1.4), why: [] }))
+    };
+  }
+};
+
+const SOURCES = [
+  kbSource('movies', 'Movies & TV', 'data/movies.json', 'Type a movie or show...'),
+  wikipedia
+];
+
+/* ---------- UI ---------- */
+const $ = id => document.getElementById(id);
+const svg = $('svg'), q = $('q'), srcSel = $('src'), statusEl = $('status'), tip = $('tip'),
+      empty = $('empty'), sugg = $('sugg');
+SOURCES.forEach(s => srcSel.add(new Option(s.label, s.id)));
+const NS = 'http://www.w3.org/2000/svg';
+const currentSource = () => SOURCES.find(s => s.id === srcSel.value);
+
+function el(name, attrs, parent) {
+  const e = document.createElementNS(NS, name);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+
+const labelW = (s, size) => Math.max(64, s.length * size * 0.56 + 26);
+
+function layout(items, W, H, cx, cy) {
+  const n = items.length, maxR = Math.min(W / 2 - 30, H / 2 - 50), minR = 110;
+  const nodes = items.map((it, i) => {
+    const size = 13 + it.score * 3;
+    const w = labelW(it.title + (it.year ? ' ' + it.year : ''), size), h = 30;
+    const t = 0.5 * Math.sqrt((i + 1) / n) + 0.5 * (1 - it.score);   // closer = more related
+    const r = minR + (maxR - minR) * Math.min(1, t);
+    const a = i * 2.39996;
+    return { it, w, h, size, r, x: cx + r * Math.cos(a) * 1.25, y: cy + r * Math.sin(a) };
+  });
+  for (let iter = 0; iter < 300; iter++) {
+    for (let i = 0; i < n; i++) {
+      const a = nodes[i];
+      const dx = (a.x - cx) / 1.25, dy = a.y - cy, d = Math.hypot(dx, dy) || 1;
+      const k = (a.r - d) * 0.08;
+      a.x += dx / d * k * 1.25; a.y += dy / d * k;
+      for (let j = i + 1; j < n; j++) {
+        const b = nodes[j];
+        const ox = (a.w + b.w) / 2 + 8 - Math.abs(a.x - b.x);
+        const oy = (a.h + b.h) / 2 + 6 - Math.abs(a.y - b.y);
+        if (ox > 0 && oy > 0) {
+          if (ox < oy) { const s = a.x < b.x ? -1 : 1; a.x += s * ox / 2; b.x -= s * ox / 2; }
+          else { const s = a.y < b.y ? -1 : 1; a.y += s * oy / 2; b.y -= s * oy / 2; }
+        }
+      }
+      a.x = Math.min(W - a.w / 2 - 8, Math.max(a.w / 2 + 8, a.x));
+      a.y = Math.min(H - 36, Math.max(70 + a.h / 2, a.y));
+    }
+  }
+  return nodes;
+}
+
+function draw(data) {
+  svg.innerHTML = '';
+  const W = innerWidth, H = innerHeight, cx = W / 2, cy = H / 2 + 14;
+  const nodes = layout(data.items, W, H, cx, cy);
+  const edges = el('g', {}, svg);
+  nodes.forEach(n => el('line', { class: 'edge', x1: cx, y1: cy, x2: n.x, y2: n.y,
+    'stroke-width': (0.8 + n.it.score * 3.2).toFixed(2), opacity: (0.35 + n.it.score * 0.6).toFixed(2) }, edges));
+  nodes.forEach((n, i) => addNode(n.it, n.x, n.y, n.w, n.h, n.size, i * 18));
+  const cw = Math.max(110, data.title.length * 10.5 + 36);
+  const g = el('g', { class: 'node center', transform: `translate(${cx},${cy})` }, svg);
+  el('rect', { x: -cw / 2, y: -22, width: cw, height: 44, rx: 22 }, g);
+  el('text', {}, g).textContent = data.title;
+}
+
+function addNode(it, x, y, w, h, size, delay) {
+  const g = el('g', { class: 'node', transform: `translate(${x},${y})`, style: 'animation-delay:' + delay + 'ms' }, svg);
+  const f = el('g', { class: 'float', style: `--d:${(5 + Math.random() * 5).toFixed(1)}s;--o:-${(Math.random() * 6).toFixed(1)}s` }, g);
+  el('rect', { x: -w / 2, y: -h / 2, width: w, height: h, rx: h / 2 }, f);
+  const t = el('text', { 'font-size': size.toFixed(1) }, f);
+  t.append(it.title);
+  if (it.year) { const y2 = el('tspan', { class: 'yr', dx: 5 }, t); y2.textContent = it.year; }
+  g.addEventListener('click', () => go(it.key, it.title));
+  g.addEventListener('mousemove', e => {
+    tip.innerHTML = '';
+    const b = document.createElement('b'); b.textContent = it.title; tip.append(b);
+    if (it.sub) { const m = document.createElement('div'); m.className = 'm'; m.textContent = it.sub; tip.append(m); }
+    if (it.desc) { const d = document.createElement('div'); d.textContent = it.desc; tip.append(d); }
+    if (it.why && it.why.length) { const wy = document.createElement('div'); wy.className = 'why';
+      wy.textContent = 'Why: ' + it.why.join(' · '); tip.append(wy); }
+    tip.style.display = 'block';
+    tip.style.left = Math.min(innerWidth - 320, e.clientX + 14) + 'px';
+    tip.style.top = Math.min(innerHeight - 140, e.clientY + 14) + 'px';
+  });
+  g.addEventListener('mouseleave', () => tip.style.display = 'none');
+}
+
+/* ---------- navigation (link per title: #movies/Q25188) ---------- */
+let current = null;
+async function show(sourceId, key) {
+  srcSel.value = sourceId;
+  const source = currentSource();
+  statusEl.textContent = 'Loading...';
+  tip.style.display = 'none';
+  try {
+    const data = await source.open(key);
+    if (!data) { statusEl.textContent = 'No related items found.'; return; }
+    current = data;
+    empty.style.display = 'none';
+    q.value = data.title;
+    q.placeholder = source.placeholder;
+    document.title = data.title + ' | Universal Map';
+    draw(data);
+    statusEl.textContent = data.credit + ' Closer means more related. Hover for why.';
+  } catch (err) {
+    console.error(err);
+    statusEl.textContent = 'Something went wrong: ' + err.message;
+  }
+}
+function go(key, title) {
+  location.hash = srcSel.value + '/' + encodeURIComponent(key);
+}
+addEventListener('hashchange', route);
+function route() {
+  const m = location.hash.slice(1).match(/^([a-z]+)\/(.+)$/);
+  if (m && SOURCES.some(s => s.id === m[1])) show(m[1], decodeURIComponent(m[2]));
+}
+
+/* ---------- search box with suggestions ---------- */
+let suggItems = [], sel = -1, seq = 0;
+function renderSugg() {
+  sugg.innerHTML = '';
+  suggItems.forEach((s, i) => {
+    const d = document.createElement('div');
+    if (i === sel) d.className = 'on';
+    d.append(s.title);
+    if (s.sub) { const sm = document.createElement('small'); sm.textContent = s.sub; d.append(sm); }
+    d.addEventListener('mousedown', e => { e.preventDefault(); pick(s); });
+    sugg.append(d);
+  });
+  sugg.style.display = suggItems.length ? 'block' : 'none';
+}
+function pick(s) { sugg.style.display = 'none'; q.blur(); go(s.key, s.title); }
+
+q.addEventListener('input', async () => {
+  const my = ++seq;
+  const text = q.value;
+  if (!text.trim()) { suggItems = []; renderSugg(); return; }
+  try {
+    const r = await currentSource().suggest(text);
+    if (my !== seq) return;
+    suggItems = r; sel = -1; renderSugg();
+  } catch (e) { console.error(e); }
+});
+q.addEventListener('keydown', async e => {
+  if (e.key === 'ArrowDown') { sel = Math.min(suggItems.length - 1, sel + 1); renderSugg(); e.preventDefault(); }
+  else if (e.key === 'ArrowUp') { sel = Math.max(-1, sel - 1); renderSugg(); e.preventDefault(); }
+  else if (e.key === 'Escape') { suggItems = []; renderSugg(); }
+  else if (e.key === 'Enter') {
+    e.preventDefault();
+    if (sel >= 0) return pick(suggItems[sel]);
+    if (suggItems.length) return pick(suggItems[0]);
+    // nothing in this database: fall back to a live Wikipedia lookup
+    const text = q.value.trim();
+    if (!text) return;
+    if (currentSource().id !== 'wikipedia') {
+      statusEl.textContent = 'Not in our ' + currentSource().label + ' database yet. Trying Wikipedia...';
+      srcSel.value = 'wikipedia';
+    }
+    const r = await wikipedia.suggest(text);
+    if (r.length) pick(r[0]); else statusEl.textContent = 'Nothing found for "' + text + '".';
+  }
+});
+q.addEventListener('blur', () => setTimeout(() => sugg.style.display = 'none', 100));
+q.addEventListener('focus', () => { if (suggItems.length) sugg.style.display = 'block'; });
+srcSel.addEventListener('change', () => { q.placeholder = currentSource().placeholder; q.focus(); });
+addEventListener('resize', () => { if (current) draw(current); });
+
+/* ---------- start ---------- */
+(async function start() {
+  if (location.hash.length > 1) return route();
+  const source = currentSource();
+  if (!source.starters) return;
+  try {
+    const list = await source.starters();
+    const chips = $('chips');
+    list.forEach(s => {
+      const b = document.createElement('button');
+      b.textContent = s.title;
+      b.addEventListener('click', () => go(s.key, s.title));
+      chips.append(b);
+    });
+  } catch (e) {
+    statusEl.textContent = e.message + '. Run the data pipeline, or switch the source to Wikipedia.';
+  }
+})();
+</script>
+</body>
+</html>
